@@ -8,8 +8,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Dict, Tuple, Type, TypeVar
 
-VERSION = "0.1.0"
-VERSION_TAG = "v0.1"
+VERSION = "0.1.1"
+VERSION_TAG = "v0.1.1"
 
 _C = TypeVar("_C")
 
@@ -85,11 +85,13 @@ class TrainConfig:
     val_fraction: float = 0.1
     amp: bool = True  # fp16 mixed precision, used only on CUDA (the T4 has no bf16)
     device: str = "auto"  # "auto", "cpu", "cuda" or "cuda:N"
+    # Stop after this many evals in a row without a new best val loss. 0 = off (v0.1.0 behaviour).
+    early_stop_patience: int = 0
 
     def __post_init__(self) -> None:
         for name in ("batch_size", "eval_interval", "eval_iters", "log_interval"):
             _check_int("TrainConfig", name, getattr(self, name), 1)
-        for name in ("seed", "max_iters", "warmup_iters"):
+        for name in ("seed", "max_iters", "warmup_iters", "early_stop_patience"):
             _check_int("TrainConfig", name, getattr(self, name), 0)
         if not 0.0 < self.val_fraction < 1.0:
             raise ValueError(f"val_fraction must be in (0, 1), got {self.val_fraction}")

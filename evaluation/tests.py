@@ -23,6 +23,7 @@ from model.attention import CausalSelfAttention
 from model.tinygpt import TinyGPT
 from model.transformer import LayerNorm
 from training.checkpoint import load_checkpoint, save_checkpoint
+from training.early_stopping import EarlyStopping
 from training.optimizer import configure_optimizer, get_lr
 from training.train import make_grad_scaler
 from training.train import train as run_training
@@ -356,16 +357,61 @@ class TestOptimizer(unittest.TestCase):
         self.assertEqual(total, model.num_parameters())
 
 
+class TestEarlyStopping(unittest.TestCase):
+    def test_stops_after_patience_bad_evals(self):
+        stopper = EarlyStopping(patience=3)
+        results = [stopper.update(v) for v in (3.0, 2.0, 2.5, 2.4, 2.1)]
+        self.assertEqual(results, [False, False, False, False, True])
+        self.assertEqual(stopper.best, 2.0)
+
+    def test_improvement_resets_the_count(self):
+        stopper = EarlyStopping(patience=2)
+        results = [stopper.update(v) for v in (3.0, 2.9, 3.0, 2.8, 3.0, 3.0)]
+        self.assertEqual(results, [False, False, False, False, False, True])
+
+    def test_equal_loss_is_not_an_improvement(self):
+        stopper = EarlyStopping(patience=1)
+        self.assertFalse(stopper.update(2.0))
+        self.assertTrue(stopper.update(2.0))
+
+    def test_patience_zero_never_stops(self):
+        stopper = EarlyStopping(patience=0)
+        self.assertFalse(any(stopper.update(5.0 + i) for i in range(100)))
+
+    def test_rejects_bad_settings(self):
+        with self.assertRaises(ValueError):
+            EarlyStopping(patience=-1)
+        with self.assertRaises(ValueError):
+            EarlyStopping(patience=2, min_delta=-0.1)
+        with self.assertRaises(ValueError):
+            TrainConfig(early_stop_patience=-1)
+
+
 class TestTrainingLoop(unittest.TestCase):
     """Runs the real training loop on CPU with a tiny model and a tiny text."""
 
     @staticmethod
-    def _train(run_dir, max_iters=40, seed=1337):
+    def _train(run_dir, max_iters=40, seed=1337, text=SAMPLE_TEXT * 3, patience=0):
         mcfg = ModelConfig(block_size=16, n_layer=2, n_head=2, n_embd=32, dropout=0.0)
         tcfg = TrainConfig(seed=seed, batch_size=8, max_iters=max_iters, eval_interval=10,
                            eval_iters=5, log_interval=10, warmup_iters=5, learning_rate=3e-3,
-                           min_lr=3e-4, amp=False, device="cpu")
-        return run_training(mcfg, tcfg, SAMPLE_TEXT * 3, run_dir, log=lambda msg: None)
+                           min_lr=3e-4, amp=False, device="cpu", early_stop_patience=patience)
+        return run_training(mcfg, tcfg, text, run_dir, log=lambda msg: None)
+
+    def test_early_stopping_ends_the_run(self):
+        # Train text is only "ab"; val text only uses characters the train text never has.
+        # Learning "ab" can only make val loss worse, so the run must stop at the first
+        # eval after step 0 when patience is 1.
+        text = "ab" * 4500 + ("cdefgh" * 200)[:1000]
+        with tempfile.TemporaryDirectory() as d:
+            m = self._train(d, max_iters=40, text=text, patience=1)
+            self.assertTrue(os.path.exists(os.path.join(d, "best.pt")))
+            last = load_checkpoint(os.path.join(d, "last.pt"))
+        self.assertTrue(m["stopped_early"])
+        self.assertEqual([h["step"] for h in m["history"]], [0, 10])
+        self.assertEqual(m["best_step"], 0)
+        self.assertEqual(m["last_step"], 10)
+        self.assertEqual(last["step"], 10)
 
     def test_end_to_end_run(self):
         with tempfile.TemporaryDirectory() as d:
@@ -374,6 +420,7 @@ class TestTrainingLoop(unittest.TestCase):
                 self.assertTrue(os.path.exists(os.path.join(d, name)), name)
             loaded = load_checkpoint(os.path.join(d, "best.pt"))
         hist = m["history"]
+        self.assertFalse(m["stopped_early"])
         self.assertEqual([h["step"] for h in hist], [0, 10, 20, 30, 40])
         self.assertTrue(all(math.isfinite(h["train_loss"]) and math.isfinite(h["val_loss"])
                             for h in hist))

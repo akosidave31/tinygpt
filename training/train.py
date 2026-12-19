@@ -25,6 +25,7 @@ from data.dataset import download_tiny_shakespeare, get_batch, load_text, train_
 from data.tokenizer import CharTokenizer
 from model.tinygpt import TinyGPT
 from training.checkpoint import new_run_dir, save_checkpoint, snapshot_code, write_json
+from training.early_stopping import EarlyStopping
 from training.optimizer import configure_optimizer, get_lr
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -134,6 +135,11 @@ def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_d
         f"{model_config.n_head} heads, {model_config.n_embd} dim, context {model_config.block_size}")
     log(f"training: {cfg.max_iters} steps x batch {cfg.batch_size} x {model_config.block_size} "
         f"tokens | lr {cfg.learning_rate:g} -> {cfg.min_lr:g} | seed {cfg.seed}")
+    patience_txt = (f"after {cfg.early_stop_patience} evals "
+                    f"({cfg.early_stop_patience * cfg.eval_interval:,} steps) without improvement"
+                    if cfg.early_stop_patience else "off")
+    log(f"regularization: dropout {model_config.dropout} | weight decay {cfg.weight_decay} | "
+        f"early stop {patience_txt}")
     log(f"sanity: a random model should start near ln({tokenizer.vocab_size}) = "
         f"{math.log(tokenizer.vocab_size):.3f}")
     if device.type == "cuda":
@@ -141,6 +147,8 @@ def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_d
 
     history: List[Dict[str, float]] = []
     best_val, best_step = math.inf, -1
+    stopper = EarlyStopping(cfg.early_stop_patience)
+    stopped_early = False
     model.train()
     t_loop = time.time()
     t_window, steps_in_window = t_loop, 0
@@ -177,6 +185,11 @@ def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_d
             mem_txt = f" | peak GPU mem {mem:.0f} MiB" if mem is not None else ""
             log(f"[eval] step {step:5d} | train {losses['train']:.4f} | val {losses['val']:.4f} "
                 f"| lr {lr:.2e}{mem_txt}{note}")
+            if stopper.update(losses["val"]):
+                stopped_early = True
+                log(f"[early stop] no val improvement in {cfg.early_stop_patience} evals; "
+                    f"stopping at step {step} (best val {best_val:.4f} at step {best_step})")
+                break
             t_window, steps_in_window = time.time(), 0  # keep eval time out of ms/iter
 
         if step == cfg.max_iters:
@@ -214,6 +227,10 @@ def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_d
         "device": device_name,
         "amp_fp16": use_amp,
         "parameters": n_params,
+        "dropout": model_config.dropout,
+        "early_stop_patience": cfg.early_stop_patience,
+        "stopped_early": stopped_early,
+        "last_step": final["step"],
         "vocab_size": tokenizer.vocab_size,
         "train_tokens": len(train_data),
         "val_tokens": len(val_data),
@@ -231,8 +248,9 @@ def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_d
     write_json(os.path.join(run_dir, "metrics.json"), metrics)
     log("-" * 72)
     mem_txt = f" | peak GPU mem {mem:.0f} MiB" if mem is not None else ""
+    stop_txt = f" | stopped early at step {final['step']}" if stopped_early else ""
     log(f"done in {train_time / 60:.1f} min | best val {best_val:.4f} at step {best_step} | "
-        f"final train {final['train_loss']:.4f} val {final['val_loss']:.4f}{mem_txt}")
+        f"final train {final['train_loss']:.4f} val {final['val_loss']:.4f}{mem_txt}{stop_txt}")
     return metrics
 
 
@@ -256,13 +274,21 @@ def main(argv=None) -> int:
     parser.add_argument("--max_iters", type=int, default=None)
     parser.add_argument("--device", default=None)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--dropout", type=float, default=None)
+    parser.add_argument("--early_stop_patience", type=int, default=None,
+                        help="evals without val improvement before stopping; 0 = off")
     args = parser.parse_args(argv)
 
     model_cfg, train_cfg = get_preset(args.preset)
     overrides = {k: v for k, v in (("max_iters", args.max_iters), ("device", args.device),
-                                   ("seed", args.seed)) if v is not None}
+                                   ("seed", args.seed),
+                                   ("early_stop_patience", args.early_stop_patience))
+                 if v is not None}
     if overrides:
         train_cfg = replace(train_cfg, **overrides)
+    if args.dropout is not None:
+        model_cfg = replace(model_cfg, dropout=args.dropout)
+        overrides["dropout"] = args.dropout
 
     download_tiny_shakespeare(args.data)
     text = load_text(args.data)
@@ -271,7 +297,8 @@ def main(argv=None) -> int:
     log, handle = _make_logger(os.path.join(run_dir, "train.log"))
     try:
         log(f"run dir: {run_dir}")
-        log(f"preset: {args.preset} | code snapshot: {n_files} files")
+        changed = ", ".join(f"{k}={v}" for k, v in overrides.items()) or "none"
+        log(f"preset: {args.preset} | overrides: {changed} | code snapshot: {n_files} files")
         train(model_cfg, train_cfg, text, run_dir, log=log)
     except KeyboardInterrupt:
         log("Interrupted. best.pt and last.pt hold the last saved state.")
