@@ -73,12 +73,16 @@ def train_val_split(data: torch.Tensor, val_fraction: float,
 def get_batch(data: torch.Tensor, batch_size: int, block_size: int,
               generator: Optional[torch.Generator] = None,
               device: Union[str, torch.device] = "cpu") -> Tuple[torch.Tensor, torch.Tensor]:
-    """Random windows from `data`. y is x shifted one token to the left (next-token targets)."""
+    """Random windows from `data`. y is x shifted one token to the left (next-token targets).
+
+    `data` may be int64 or, for large corpora stored one byte per token, uint8; the
+    batches are always int64.
+    """
     if len(data) <= block_size:
         raise ValueError(f"Need more than {block_size} tokens to sample a batch, got {len(data)}")
     starts = torch.randint(len(data) - block_size, (batch_size,), generator=generator).tolist()
-    x = torch.stack([data[i:i + block_size] for i in starts])
-    y = torch.stack([data[i + 1:i + 1 + block_size] for i in starts])
+    x = torch.stack([data[i:i + block_size] for i in starts]).long()
+    y = torch.stack([data[i + 1:i + 1 + block_size] for i in starts]).long()
     device = torch.device(device)
     if device.type == "cuda":
         return (x.pin_memory().to(device, non_blocking=True),

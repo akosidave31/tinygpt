@@ -16,15 +16,23 @@ import unittest
 import torch
 import torch.nn.functional as F
 
-from config.model_config import ModelConfig, TrainConfig
+from config.model_config import ModelConfig, TrainConfig, get_preset
+from data.chat import (ASSISTANT, END, IGNORE_INDEX, USER, build_examples, build_prompt,
+                       chat_tokenizer, clean_conversation, sft_batch, split_conversations)
 from data.dataset import get_batch, train_val_split
+from data.own_chats import held_out_prompts, make_conversations
+from data.text import ascii_ids, normalize_text
+from data.tinystories import load_ids, prepare_split, stories_to_ids
 from data.tokenizer import CharTokenizer
+from evaluation.chat_eval import keyword_hit
+from inference.chat import chat_reply
 from model.attention import CausalSelfAttention
 from model.tinygpt import TinyGPT
 from model.transformer import LayerNorm
 from training.checkpoint import load_checkpoint, save_checkpoint
 from training.early_stopping import EarlyStopping
 from training.optimizer import configure_optimizer, get_lr
+from training.sft import train_sft
 from training.train import make_grad_scaler
 from training.train import train as run_training
 
@@ -435,6 +443,254 @@ class TestTrainingLoop(unittest.TestCase):
         for ha, hb in zip(a["history"], b["history"]):
             self.assertAlmostEqual(ha["train_loss"], hb["train_loss"], places=6)
             self.assertAlmostEqual(ha["val_loss"], hb["val_loss"], places=6)
+
+
+# ---------------------------------------------------------------- v0.3: data and chat
+
+CONV = [("user", "hi"), ("assistant", "hello"), ("user", "how are you?"), ("assistant", "fine")]
+
+
+def chat_model(seed: int = 0, block_size: int = 32, **overrides):
+    tok = chat_tokenizer()
+    kwargs = dict(vocab_size=tok.vocab_size, block_size=block_size, n_layer=2, n_head=2,
+                  n_embd=32, dropout=0.0)
+    kwargs.update(overrides)
+    torch.manual_seed(seed)
+    model = TinyGPT(ModelConfig(**kwargs))
+    model.eval()
+    return model, tok
+
+
+class TestChatTokenizer(unittest.TestCase):
+    def setUp(self):
+        self.tok = chat_tokenizer()
+
+    def test_vocabulary_layout(self):
+        self.assertEqual(self.tok.num_chars, 96)
+        self.assertEqual(self.tok.vocab_size, 99)
+        self.assertEqual([self.tok.special_id(s) for s in (USER, ASSISTANT, END)], [96, 97, 98])
+        self.assertEqual(self.tok.chars[:2], ["\n", " "])
+
+    def test_text_cannot_forge_special_tokens(self):
+        ids = self.tok.encode("<|end|>")
+        self.assertEqual(len(ids), 7)
+        self.assertTrue(all(i < self.tok.num_chars for i in ids))
+
+    def test_decode_with_and_without_specials(self):
+        ids = [self.tok.special_id(USER)] + self.tok.encode("hi") + [self.tok.special_id(END)]
+        self.assertEqual(self.tok.decode(ids), "<|user|>hi<|end|>")
+        self.assertEqual(self.tok.decode(ids, skip_specials=True), "hi")
+
+    def test_dict_roundtrip_and_v01_files(self):
+        self.assertEqual(CharTokenizer.from_dict(self.tok.to_dict()), self.tok)
+        old = CharTokenizer.from_dict({"type": "char", "chars": ["a", "b"]})
+        self.assertEqual(old.specials, [])
+        self.assertEqual(old.vocab_size, 2)
+
+    def test_rejects_bad_specials(self):
+        with self.assertRaises(ValueError):
+            CharTokenizer(["a"], ["x"])
+        with self.assertRaises(ValueError):
+            CharTokenizer(["a"], ["<|a|>", "<|a|>"])
+
+
+class TestTextNormalize(unittest.TestCase):
+    def test_ascii_passes_through(self):
+        self.assertEqual(normalize_text("Hello, world!\nOk."), "Hello, world!\nOk.")
+
+    def test_maps_common_unicode(self):
+        self.assertEqual(normalize_text("\u201cHi\u201d \u2014 it\u2019s caf\u00e9\u2026\tok"),
+                         "\"Hi\" - it's cafe... ok")
+
+    def test_drops_what_it_cannot_map(self):
+        self.assertEqual(normalize_text("ok \U0001F600 \u4e2d\u6587\x07"), "ok  ")
+
+    def test_output_always_fits_the_vocabulary(self):
+        tok = chat_tokenizer()
+        text = normalize_text("Ma\u00f1ana \u00bfqu\u00e9? \u00df \u2122 \U0001F680 \r\n\t\u00a0end")
+        self.assertTrue(all(c in tok.stoi for c in text))
+
+    def test_fast_encoding_matches_encode(self):
+        tok = chat_tokenizer()
+        text = normalize_text(SAMPLE_TEXT)
+        self.assertEqual(list(ascii_ids(text, tok)), tok.encode(text))
+        with self.assertRaises(ValueError):
+            ascii_ids("abc", CharTokenizer(["a", "b"]))
+
+
+class TestTinyStoriesPrep(unittest.TestCase):
+    RAW = ("Once upon a time.\n<|endoftext|>\nTom had a dog\u2019s ball.\n<|endoftext|>\n"
+           "The end is cut")
+
+    def test_stories_are_joined_with_end(self):
+        tok = chat_tokenizer()
+        r = stories_to_ids(self.RAW, tok, truncated=True)
+        self.assertEqual(r["stories"], 2)
+        self.assertEqual(tok.decode(list(r["ids"])),
+                         "Once upon a time.<|end|>Tom had a dog's ball.<|end|>")
+        full = stories_to_ids(self.RAW, tok, truncated=False)
+        self.assertEqual(full["stories"], 3)
+        self.assertTrue(tok.decode(list(full["ids"])).endswith("The end is cut<|end|>"))
+
+    def test_prepare_and_load_roundtrip(self):
+        tok = chat_tokenizer()
+        with tempfile.TemporaryDirectory() as d:
+            raw = os.path.join(d, "raw.txt")
+            with open(raw, "w", encoding="utf-8") as f:
+                f.write(self.RAW * 20)
+            out = os.path.join(d, "ids.bin")
+            stats = prepare_split(raw, out, tok, truncated=True, log=lambda m: None)
+            data = load_ids(out)
+        self.assertEqual(data.dtype, torch.uint8)
+        self.assertEqual(len(data), stats["tokens"])
+        x, y = get_batch(data, 4, 16, generator=torch.Generator().manual_seed(0))
+        self.assertEqual(x.dtype, torch.long)
+        self.assertTrue(torch.equal(x[:, 1:], y[:, :-1]))
+
+
+class TestChatData(unittest.TestCase):
+    def setUp(self):
+        self.tok = chat_tokenizer()
+
+    def test_one_example_per_reply_with_masked_loss(self):
+        examples, stats = build_examples(self.tok, [CONV], 512)
+        self.assertEqual(stats, {"examples": 2, "dropped_too_long": 0})
+        for (ids, labels), expected in zip(examples, ("hello<|end|>", "fine<|end|>")):
+            self.assertEqual(len(ids), len(labels))
+            trained = [l for l in labels if l != IGNORE_INDEX]
+            self.assertEqual(self.tok.decode(trained), expected)
+            self.assertEqual(ids[len(ids) - len(trained):], trained)
+
+    def test_old_turns_are_trimmed_to_fit(self):
+        # turn lengths in tokens: 4, 7, 14, 6; the last pair is 20 tokens
+        examples, stats = build_examples(self.tok, [CONV], 20)
+        self.assertEqual(stats["examples"], 2)
+        ids, _ = examples[1]
+        self.assertEqual(len(ids), 20)
+        self.assertEqual(ids[0], self.tok.special_id(USER))
+        self.assertIn("how are you?", self.tok.decode(ids))
+
+    def test_reply_without_room_for_its_question_is_dropped(self):
+        examples, stats = build_examples(self.tok, [CONV], 10)
+        self.assertEqual(stats, {"examples": 1, "dropped_too_long": 1})
+
+    def test_clean_conversation(self):
+        got = clean_conversation([{"role": "system", "content": "be nice"},
+                                  {"role": "user", "content": "Hi\u2019"},
+                                  {"role": "assistant", "content": "Yo"}])
+        self.assertEqual(got, [("user", "Hi'"), ("assistant", "Yo")])
+        self.assertIsNone(clean_conversation([{"role": "tool", "content": "x"}]))
+        self.assertIsNone(clean_conversation([{"role": "user", "content": "hi"}]))
+        self.assertIsNone(clean_conversation([{"role": "user", "content": "  "},
+                                              {"role": "assistant", "content": "x"}]))
+
+    def test_padding_and_masked_loss(self):
+        model, tok = chat_model()
+        examples, _ = build_examples(tok, [CONV], 32)
+        pad = tok.special_id(END)
+        x, y = sft_batch(examples, [0, 1], pad, torch.device("cpu"))
+        n0 = len(examples[0][0]) - 1
+        self.assertEqual(tuple(x.shape), (2, len(examples[1][0]) - 1))
+        self.assertTrue(bool((x[0, n0:] == pad).all()))
+        self.assertTrue(bool((y[0, n0:] == IGNORE_INDEX).all()))
+        self.assertEqual(int((y != IGNORE_INDEX).sum()), len("hello") + 1 + len("fine") + 1)
+        with torch.no_grad():
+            logits, loss = model(x, y)
+            manual = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1),
+                                     ignore_index=IGNORE_INDEX)
+            alone, _ = model(x[:1, :n0])
+        torch.testing.assert_close(loss, manual)
+        torch.testing.assert_close(logits[0, :n0], alone[0], atol=1e-5, rtol=0)  # pad is invisible
+
+    def test_split_is_by_conversation_and_seeded(self):
+        train, val = split_conversations(list(range(100)), 0.1, seed=3)
+        self.assertEqual((len(train), len(val)), (90, 10))
+        self.assertFalse(set(train) & set(val))
+        self.assertEqual(split_conversations(list(range(100)), 0.1, seed=3), (train, val))
+
+    def test_prompt_keeps_recent_turns_and_fits(self):
+        history = [("user", f"message {i}") if i % 2 == 0 else ("assistant", "ok")
+                   for i in range(50)]
+        ids = build_prompt(self.tok, history, "last question?", 64)
+        self.assertLessEqual(len(ids), 64)
+        self.assertEqual(ids[-1], self.tok.special_id(ASSISTANT))
+        self.assertIn("last question?", self.tok.decode(ids))
+        self.assertNotIn("message 0", self.tok.decode(ids))
+
+
+class TestOwnChats(unittest.TestCase):
+    def test_held_out_wordings_never_appear_in_training(self):
+        def user_msgs(convs):
+            return {m["content"] for c in convs for m in c["messages"] if m["role"] == "user"}
+        train = user_msgs(make_conversations(300, 1337, held_out=False))
+        val = user_msgs(make_conversations(40, 1338, held_out=True))
+        self.assertFalse(train & val)
+        for _, prompt, _ in held_out_prompts():
+            self.assertNotIn(prompt, train)
+
+    def test_deterministic_and_clean(self):
+        convs = make_conversations(20, 7, held_out=False)
+        self.assertEqual(convs, make_conversations(20, 7, held_out=False))
+        self.assertTrue(all(clean_conversation(c["messages"]) for c in convs))
+
+    def test_keyword_hit_uses_whole_words(self):
+        self.assertTrue(keyword_hit("I am TinyGPT!", ("tinygpt",)))
+        self.assertFalse(keyword_hit("this is fine", ("hi",)))
+        self.assertTrue(keyword_hit("I don't know that.", ("don't know",)))
+
+
+class TestChatGeneration(unittest.TestCase):
+    def test_generation_stops_at_stop_token(self):
+        model, tok = chat_model()
+        prompt = torch.tensor([tok.encode("hi")], dtype=torch.long)
+        first = int(model.generate(prompt, 1, temperature=0.0)[0, -1])
+        out = model.generate(prompt, 50, temperature=0.0, stop_ids=[first])
+        self.assertEqual(out.size(1), prompt.size(1) + 1)
+
+    def test_v03_presets(self):
+        pre_m, pre_t = get_preset("ts_pretrain")
+        sft_m, sft_t = get_preset("sft")
+        self.assertEqual(pre_m.block_size, sft_m.block_size)
+        n = TinyGPT(ModelConfig(**{**pre_m.to_dict(), "vocab_size": 99})).num_parameters()
+        self.assertTrue(1_000_000 <= n <= 5_000_000)
+        self.assertLess(sft_t.learning_rate, pre_t.learning_rate)
+
+
+class TestSFTTraining(unittest.TestCase):
+    def test_init_state_is_loaded(self):
+        source, tok = chat_model(seed=5)
+        examples, _ = build_examples(tok, [CONV], 32)
+        tcfg = TrainConfig(batch_size=2, max_iters=0, eval_interval=1, eval_iters=1,
+                           log_interval=1, amp=False, device="cpu")
+        with tempfile.TemporaryDirectory() as d:
+            train_sft(source.config, tcfg, tok, examples, examples, d, log=lambda m: None,
+                      init_state=source.state_dict())
+            loaded = load_checkpoint(os.path.join(d, "best.pt"))
+        state = loaded["model"].state_dict()
+        for key, value in source.state_dict().items():
+            self.assertTrue(torch.equal(value, state[key]), key)
+
+    def test_learns_to_answer_and_stop(self):
+        tok = chat_tokenizer()
+        convs = [[("user", "hi"), ("assistant", "hello there")],
+                 [("user", "bye"), ("assistant", "see you")]]
+        train_ex, _ = build_examples(tok, convs * 10, 32)
+        val_ex, _ = build_examples(tok, convs, 32)
+        mcfg = ModelConfig(vocab_size=tok.vocab_size, block_size=32, n_layer=2, n_head=2,
+                           n_embd=64, dropout=0.0)
+        tcfg = TrainConfig(batch_size=8, max_iters=400, eval_interval=100, eval_iters=1,
+                           log_interval=100, warmup_iters=10, learning_rate=3e-3, min_lr=3e-4,
+                           amp=False, device="cpu")
+        with tempfile.TemporaryDirectory() as d:
+            m = train_sft(mcfg, tcfg, tok, train_ex, val_ex, d, log=lambda msg: None)
+            loaded = load_checkpoint(os.path.join(d, "best.pt"))
+        self.assertEqual(m["stage"], "sft")
+        self.assertEqual(loaded["metrics"]["stage"], "sft")
+        for question, answer in (("hi", "hello there"), ("bye", "see you")):
+            reply, stopped = chat_reply(loaded["model"], tok, [], question, max_new_tokens=30,
+                                        temperature=0.0)
+            self.assertTrue(stopped, f"no <|end|> after {question!r}: {reply!r}")
+            self.assertEqual(reply, answer)
 
 
 @unittest.skipUnless(HAS_CUDA, "CUDA not available")

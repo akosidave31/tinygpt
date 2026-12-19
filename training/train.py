@@ -1,10 +1,15 @@
-"""TinyGPT v0.1 training loop.
+"""TinyGPT training loop.
 
-From the project root:
+fit() is the one loop every stage uses: warmup + cosine LR, AdamW, fp16 autocast on CUDA,
+gradient clipping, fixed evaluation sets, best/last checkpoints and early stopping.
+Callers only say how to draw a training batch and which batches to evaluate on:
+
+- train():     v0.1 Shakespeare character model from a text file (the CLI below)
+- train_lm():  any token stream, e.g. TinyStories (training/pretrain.py)
+- train_sft(): chat fine-tuning with a masked loss (training/sft.py)
+
+CLI for the v0.1 character model, from the project root:
     python -u -m training.train --preset t4 --data /path/tinyshakespeare.txt --out_root /path/checkpoints
-
-Each run writes to <out_root>/v0.1/run_<timestamp>/:
-    best.pt, last.pt, config.json, tokenizer.json, metrics.json, train.log, code_snapshot.zip
 """
 from __future__ import annotations
 
@@ -16,7 +21,7 @@ import random
 import sys
 import time
 from dataclasses import replace
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -29,6 +34,11 @@ from training.early_stopping import EarlyStopping
 from training.optimizer import configure_optimizer, get_lr
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+IGNORE_INDEX = -100  # targets with this value are not trained on (see data/chat.py)
+
+Batch = Tuple[torch.Tensor, torch.Tensor]
+BatchFn = Callable[[torch.Generator, torch.device], Batch]
+EvalFn = Callable[[torch.device], Iterable[Batch]]
 
 
 def set_seed(seed: int) -> None:
@@ -72,76 +82,105 @@ def gpu_peak_mib(device: torch.device) -> Optional[float]:
 
 
 @torch.no_grad()
-def estimate_loss(model: TinyGPT, splits: Dict[str, torch.Tensor], batch_size: int,
-                  block_size: int, eval_iters: int, device: torch.device, use_amp: bool,
-                  seed: int) -> Dict[str, float]:
-    """Mean loss over eval_iters batches per split, with dropout off.
+def evaluate_batches(model: TinyGPT, batches: Iterable[Batch], device: torch.device,
+                     use_amp: bool) -> float:
+    """Mean loss per target token over the batches, with dropout off.
 
-    Each split's generator is re-seeded every call, so every evaluation sees the
-    same batches and the numbers are comparable across steps and after reloading.
+    Weighting by target tokens matters for SFT, where batches hold different numbers of
+    unmasked targets; for plain language modeling every batch has the same count.
     """
     was_training = model.training
     model.eval()
-    out: Dict[str, float] = {}
+    total, count = 0.0, 0
     try:
-        for name, data in splits.items():
-            gen = torch.Generator().manual_seed(seed)
-            total = 0.0
-            for _ in range(eval_iters):
-                x, y = get_batch(data, batch_size, block_size, generator=gen, device=device)
-                with autocast_context(device, use_amp):
-                    _, loss = model(x, y)
-                total += loss.item()
-            out[name] = total / eval_iters
+        for x, y in batches:
+            with autocast_context(device, use_amp):
+                _, loss = model(x, y)
+            n = int((y != IGNORE_INDEX).sum().item())
+            total += loss.item() * n
+            count += n
     finally:
         model.train(was_training)
-    return out
+    if count == 0:
+        raise ValueError("Evaluation batches contain no target tokens")
+    return total / count
 
 
-def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_dir: str,
-          log: Callable[[str], None] = print) -> Dict[str, Any]:
-    """Trains a TinyGPT on `text` and writes checkpoints and metrics into run_dir."""
+def lm_eval_batches(data: torch.Tensor, batch_size: int, block_size: int, eval_iters: int,
+                    seed: int) -> EvalFn:
+    """eval_iters random windows, re-seeded on every call so each evaluation (and every
+    reload check later) sees exactly the same batches."""
+    def batches(device: torch.device):
+        gen = torch.Generator().manual_seed(seed)
+        for _ in range(eval_iters):
+            yield get_batch(data, batch_size, block_size, generator=gen, device=device)
+    return batches
+
+
+def estimate_loss(model: TinyGPT, splits: Dict[str, torch.Tensor], batch_size: int,
+                  block_size: int, eval_iters: int, device: torch.device, use_amp: bool,
+                  seed: int) -> Dict[str, float]:
+    """Language-model loss per split (kept for evaluate.py and older notebooks)."""
+    return {name: evaluate_batches(model, lm_eval_batches(data, batch_size, block_size,
+                                                          eval_iters, seed)(device),
+                                   device, use_amp)
+            for name, data in splits.items()}
+
+
+def fit(model_config: ModelConfig, train_config: TrainConfig, tokenizer: CharTokenizer,
+        train_batch: BatchFn, eval_sets: Dict[str, EvalFn], run_dir: str,
+        log: Callable[[str], None] = print, *, stage: str = "char_lm",
+        init_state: Optional[Dict[str, torch.Tensor]] = None,
+        extra_metrics: Optional[Dict[str, Any]] = None, data_info: str = "") -> Dict[str, Any]:
+    """Trains a TinyGPT and writes best.pt, last.pt, config.json, tokenizer.json and
+    metrics.json into run_dir. eval_sets must have "train" and "val" entries; best.pt
+    and early stopping follow the "val" loss."""
     cfg = train_config
+    if "train" not in eval_sets or "val" not in eval_sets:
+        raise ValueError("eval_sets needs 'train' and 'val' entries")
+    if model_config.vocab_size != tokenizer.vocab_size:
+        raise ValueError(f"Model vocab {model_config.vocab_size} != tokenizer vocab "
+                         f"{tokenizer.vocab_size}")
     os.makedirs(run_dir, exist_ok=True)
     t_start = time.time()
     set_seed(cfg.seed)
     device = resolve_device(cfg.device)
     use_amp = bool(cfg.amp and device.type == "cuda")
-
-    tokenizer = CharTokenizer.fit(text)
-    model_config = replace(model_config, vocab_size=tokenizer.vocab_size)
-    data = torch.tensor(tokenizer.encode(text), dtype=torch.long)
-    train_data, val_data = train_val_split(data, cfg.val_fraction, model_config.block_size)
     tokenizer.save(os.path.join(run_dir, "tokenizer.json"))
     write_json(os.path.join(run_dir, "config.json"),
-               {"tinygpt_version": VERSION, "model": model_config.to_dict(),
+               {"tinygpt_version": VERSION, "stage": stage, "model": model_config.to_dict(),
                 "train": cfg.to_dict()})
 
-    model = TinyGPT(model_config).to(device)
+    model = TinyGPT(model_config)
+    if init_state is not None:
+        model.load_state_dict(init_state)
+    model = model.to(device)
     n_params = model.num_parameters()
     optimizer = configure_optimizer(model, cfg.weight_decay, cfg.learning_rate,
                                     (cfg.beta1, cfg.beta2))
     scaler = make_grad_scaler(use_amp)
     batch_gen = torch.Generator().manual_seed(cfg.seed)
-    eval_seed = cfg.seed + 1
-    tokens_per_step = cfg.batch_size * model_config.block_size
     device_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
 
-    log(f"TinyGPT {VERSION} | device {device_name} | fp16 AMP {'on' if use_amp else 'off'} "
-        f"| torch {torch.__version__}")
-    log(f"data: {len(text):,} chars | vocab {tokenizer.vocab_size} | "
-        f"train {len(train_data):,} tokens | val {len(val_data):,} tokens")
+    log(f"TinyGPT {VERSION} | stage {stage} | device {device_name} | "
+        f"fp16 AMP {'on' if use_amp else 'off'} | torch {torch.__version__}")
+    if data_info:
+        log(f"data: {data_info}")
     log(f"model: {n_params:,} parameters ({n_params / 1e6:.2f}M) | {model_config.n_layer} layers, "
-        f"{model_config.n_head} heads, {model_config.n_embd} dim, context {model_config.block_size}")
-    log(f"training: {cfg.max_iters} steps x batch {cfg.batch_size} x {model_config.block_size} "
-        f"tokens | lr {cfg.learning_rate:g} -> {cfg.min_lr:g} | seed {cfg.seed}")
+        f"{model_config.n_head} heads, {model_config.n_embd} dim, context {model_config.block_size}"
+        f" | vocab {model_config.vocab_size}")
+    log(f"training: {cfg.max_iters} steps x batch {cfg.batch_size} | "
+        f"lr {cfg.learning_rate:g} -> {cfg.min_lr:g} | seed {cfg.seed}")
     patience_txt = (f"after {cfg.early_stop_patience} evals "
                     f"({cfg.early_stop_patience * cfg.eval_interval:,} steps) without improvement"
                     if cfg.early_stop_patience else "off")
     log(f"regularization: dropout {model_config.dropout} | weight decay {cfg.weight_decay} | "
         f"early stop {patience_txt}")
-    log(f"sanity: a random model should start near ln({tokenizer.vocab_size}) = "
-        f"{math.log(tokenizer.vocab_size):.3f}")
+    if init_state is None:
+        log(f"sanity: a random model should start near ln({model_config.vocab_size}) = "
+            f"{math.log(model_config.vocab_size):.3f}")
+    else:
+        log("starting from pretrained weights")
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
@@ -149,12 +188,19 @@ def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_d
     best_val, best_step = math.inf, -1
     stopper = EarlyStopping(cfg.early_stop_patience)
     stopped_early = False
+    tokens_seen = 0
     model.train()
     t_loop = time.time()
-    t_window, steps_in_window = t_loop, 0
+    t_window, steps_in_window, tokens_in_window = t_loop, 0, 0
 
     def checkpoint_metrics() -> Dict[str, Any]:
-        return {"history": list(history), "device_type": device.type}
+        return {"history": list(history), "device_type": device.type, "stage": stage}
+
+    def save(name: str, step: int) -> None:
+        save_checkpoint(os.path.join(run_dir, name), model=model, model_config=model_config,
+                        train_config=cfg, tokenizer=tokenizer, step=step,
+                        best_val_loss=best_val, optimizer=optimizer, scaler=scaler,
+                        metrics=checkpoint_metrics())
 
     for step in range(cfg.max_iters + 1):
         lr = get_lr(step, cfg.learning_rate, cfg.min_lr, cfg.warmup_iters, cfg.max_iters)
@@ -162,9 +208,8 @@ def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_d
             group["lr"] = lr
 
         if step % cfg.eval_interval == 0 or step == cfg.max_iters:
-            losses = estimate_loss(model, {"train": train_data, "val": val_data}, cfg.batch_size,
-                                   model_config.block_size, cfg.eval_iters, device, use_amp,
-                                   eval_seed)
+            losses = {name: evaluate_batches(model, fn(device), device, use_amp)
+                      for name, fn in eval_sets.items()}
             if not all(math.isfinite(v) for v in losses.values()):
                 raise FloatingPointError(f"Non-finite eval loss at step {step}: {losses}")
             history.append({"step": step, "train_loss": losses["train"],
@@ -172,15 +217,9 @@ def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_d
             note = ""
             if losses["val"] < best_val:
                 best_val, best_step = losses["val"], step
-                save_checkpoint(os.path.join(run_dir, "best.pt"), model=model,
-                                model_config=model_config, train_config=cfg, tokenizer=tokenizer,
-                                step=step, best_val_loss=best_val, optimizer=optimizer,
-                                scaler=scaler, metrics=checkpoint_metrics())
+                save("best.pt", step)
                 note = " | saved best.pt"
-            save_checkpoint(os.path.join(run_dir, "last.pt"), model=model,
-                            model_config=model_config, train_config=cfg, tokenizer=tokenizer,
-                            step=step, best_val_loss=best_val, optimizer=optimizer,
-                            scaler=scaler, metrics=checkpoint_metrics())
+            save("last.pt", step)
             mem = gpu_peak_mib(device)
             mem_txt = f" | peak GPU mem {mem:.0f} MiB" if mem is not None else ""
             log(f"[eval] step {step:5d} | train {losses['train']:.4f} | val {losses['val']:.4f} "
@@ -190,13 +229,12 @@ def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_d
                 log(f"[early stop] no val improvement in {cfg.early_stop_patience} evals; "
                     f"stopping at step {step} (best val {best_val:.4f} at step {best_step})")
                 break
-            t_window, steps_in_window = time.time(), 0  # keep eval time out of ms/iter
+            t_window, steps_in_window, tokens_in_window = time.time(), 0, 0
 
         if step == cfg.max_iters:
             break
 
-        x, y = get_batch(train_data, cfg.batch_size, model_config.block_size,
-                         generator=batch_gen, device=device)
+        x, y = train_batch(batch_gen, device)
         with autocast_context(device, use_amp):
             _, loss = model(x, y)
         if not torch.isfinite(loss):
@@ -209,20 +247,24 @@ def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_d
         scaler.update()
         optimizer.zero_grad(set_to_none=True)
         steps_in_window += 1
+        tokens_in_window += x.numel()
+        tokens_seen += x.numel()
 
         if step % cfg.log_interval == 0:
             loss_val = loss.item()
             now = time.time()
-            dt = max((now - t_window) / max(1, steps_in_window), 1e-9)
+            elapsed = max(now - t_window, 1e-9)
             log(f"iter {step:5d} | loss {loss_val:.4f} | lr {lr:.2e} | grad norm "
-                f"{float(grad_norm):.3f} | {dt * 1000:.1f} ms/iter | {tokens_per_step / dt:,.0f} tok/s")
-            t_window, steps_in_window = now, 0
+                f"{float(grad_norm):.3f} | {elapsed * 1000 / max(1, steps_in_window):.1f} ms/iter"
+                f" | {tokens_in_window / elapsed:,.0f} tok/s")
+            t_window, steps_in_window, tokens_in_window = now, 0, 0
 
     train_time = time.time() - t_loop
     mem = gpu_peak_mib(device)
     final = history[-1]
     metrics: Dict[str, Any] = {
         "tinygpt_version": VERSION,
+        "stage": stage,
         "torch_version": str(torch.__version__),
         "device": device_name,
         "amp_fp16": use_amp,
@@ -232,10 +274,8 @@ def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_d
         "stopped_early": stopped_early,
         "last_step": final["step"],
         "vocab_size": tokenizer.vocab_size,
-        "train_tokens": len(train_data),
-        "val_tokens": len(val_data),
         "max_iters": cfg.max_iters,
-        "tokens_per_step": tokens_per_step,
+        "tokens_seen": tokens_seen,
         "train_time_sec": round(train_time, 1),
         "total_time_sec": round(time.time() - t_start, 1),
         "peak_gpu_mem_mib": round(mem, 1) if mem is not None else None,
@@ -243,6 +283,7 @@ def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_d
         "final_val_loss": final["val_loss"],
         "best_val_loss": best_val,
         "best_step": best_step,
+        **(extra_metrics or {}),
         "history": history,
     }
     write_json(os.path.join(run_dir, "metrics.json"), metrics)
@@ -252,6 +293,38 @@ def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_d
     log(f"done in {train_time / 60:.1f} min | best val {best_val:.4f} at step {best_step} | "
         f"final train {final['train_loss']:.4f} val {final['val_loss']:.4f}{mem_txt}{stop_txt}")
     return metrics
+
+
+def train_lm(model_config: ModelConfig, train_config: TrainConfig, tokenizer: CharTokenizer,
+             train_data: torch.Tensor, val_data: torch.Tensor, run_dir: str,
+             log: Callable[[str], None] = print, *, stage: str = "char_lm",
+             init_state: Optional[Dict[str, torch.Tensor]] = None,
+             extra_metrics: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Next-token training on token streams (random windows of block_size)."""
+    cfg, T = train_config, model_config.block_size
+
+    def train_batch(gen: torch.Generator, device: torch.device) -> Batch:
+        return get_batch(train_data, cfg.batch_size, T, generator=gen, device=device)
+
+    eval_seed = cfg.seed + 1
+    eval_sets = {"train": lm_eval_batches(train_data, cfg.batch_size, T, cfg.eval_iters, eval_seed),
+                 "val": lm_eval_batches(val_data, cfg.batch_size, T, cfg.eval_iters, eval_seed)}
+    extra = {"train_tokens": len(train_data), "val_tokens": len(val_data),
+             **(extra_metrics or {})}
+    return fit(model_config, cfg, tokenizer, train_batch, eval_sets, run_dir, log, stage=stage,
+               init_state=init_state, extra_metrics=extra,
+               data_info=f"train {len(train_data):,} tokens | val {len(val_data):,} tokens")
+
+
+def train(model_config: ModelConfig, train_config: TrainConfig, text: str, run_dir: str,
+          log: Callable[[str], None] = print) -> Dict[str, Any]:
+    """v0.1 character model: vocabulary from the text, contiguous 90/10 split."""
+    tokenizer = CharTokenizer.fit(text)
+    model_config = replace(model_config, vocab_size=tokenizer.vocab_size)
+    data = torch.tensor(tokenizer.encode(text), dtype=torch.long)
+    train_data, val_data = train_val_split(data, train_config.val_fraction, model_config.block_size)
+    log(f"text: {len(text):,} chars | vocab {tokenizer.vocab_size}")
+    return train_lm(model_config, train_config, tokenizer, train_data, val_data, run_dir, log)
 
 
 def _make_logger(path: str):
@@ -265,8 +338,40 @@ def _make_logger(path: str):
     return log, handle
 
 
+def launch(out_root: str, run_name: Optional[str], pointer_name: str,
+           header: Sequence[str], body: Callable[[str, Callable[[str], None]], Any]) -> int:
+    """Shared CLI wrapper: new run folder, code snapshot, train.log, and a pointer file
+    (written only after success) naming the finished run."""
+    run_dir = new_run_dir(out_root, VERSION_TAG, run_name)
+    n_files = snapshot_code(PROJECT_ROOT, os.path.join(run_dir, "code_snapshot.zip"))
+    log, handle = _make_logger(os.path.join(run_dir, "train.log"))
+    try:
+        log(f"run dir: {run_dir}")
+        for line in header:
+            log(line)
+        log(f"code snapshot: {n_files} files")
+        body(run_dir, log)
+    except KeyboardInterrupt:
+        log("Interrupted. best.pt and last.pt hold the last saved state.")
+        return 130
+    except Exception as exc:
+        log(f"ERROR: {type(exc).__name__}: {exc}")
+        raise
+    finally:
+        handle.close()
+    pointer = os.path.join(out_root, VERSION_TAG, pointer_name)
+    with open(pointer, "w", encoding="utf-8") as f:
+        f.write(run_dir + "\n")
+    print(f"{pointer_name} -> {run_dir}")
+    return 0
+
+
+def describe_overrides(overrides: Dict[str, Any]) -> str:
+    return ", ".join(f"{k}={v}" for k, v in overrides.items()) or "none"
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Train TinyGPT v0.1")
+    parser = argparse.ArgumentParser(description="Train the TinyGPT v0.1 character model")
     parser.add_argument("--preset", default="t4", choices=["t4", "cpu_smoke"])
     parser.add_argument("--data", default=os.path.join(PROJECT_ROOT, "data", "tinyshakespeare.txt"))
     parser.add_argument("--out_root", default=os.path.join(PROJECT_ROOT, "checkpoints"))
@@ -292,28 +397,9 @@ def main(argv=None) -> int:
 
     download_tiny_shakespeare(args.data)
     text = load_text(args.data)
-    run_dir = new_run_dir(args.out_root, VERSION_TAG, args.run_name)
-    n_files = snapshot_code(PROJECT_ROOT, os.path.join(run_dir, "code_snapshot.zip"))
-    log, handle = _make_logger(os.path.join(run_dir, "train.log"))
-    try:
-        log(f"run dir: {run_dir}")
-        changed = ", ".join(f"{k}={v}" for k, v in overrides.items()) or "none"
-        log(f"preset: {args.preset} | overrides: {changed} | code snapshot: {n_files} files")
-        train(model_cfg, train_cfg, text, run_dir, log=log)
-    except KeyboardInterrupt:
-        log("Interrupted. best.pt and last.pt hold the last saved state.")
-        return 130
-    except Exception as exc:
-        log(f"ERROR: {type(exc).__name__}: {exc}")
-        raise
-    finally:
-        handle.close()
-
-    pointer = os.path.join(args.out_root, VERSION_TAG, "LATEST_RUN.txt")
-    with open(pointer, "w", encoding="utf-8") as f:
-        f.write(run_dir + "\n")
-    print(f"LATEST_RUN.txt -> {run_dir}")
-    return 0
+    return launch(args.out_root, args.run_name, "LATEST_RUN.txt",
+                  [f"preset: {args.preset} | overrides: {describe_overrides(overrides)}"],
+                  lambda run_dir, log: train(model_cfg, train_cfg, text, run_dir, log=log))
 
 
 if __name__ == "__main__":

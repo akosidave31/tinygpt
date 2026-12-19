@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -71,15 +71,21 @@ class TinyGPT(nn.Module):
             if targets.shape != idx.shape:
                 raise ValueError(
                     f"targets shape {tuple(targets.shape)} must match idx shape {tuple(idx.shape)}")
+            # Targets equal to -100 are skipped (used to mask prompts and padding in SFT).
             loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)),
-                                   targets.reshape(-1))
+                                   targets.reshape(-1), ignore_index=-100)
         return logits, loss
 
     @torch.no_grad()
     def generate(self, idx: torch.Tensor, max_new_tokens: int, temperature: float = 1.0,
                  top_k: Optional[int] = None,
-                 generator: Optional[torch.Generator] = None) -> torch.Tensor:
-        """Appends max_new_tokens sampled tokens to idx (B, T). temperature=0 means greedy."""
+                 generator: Optional[torch.Generator] = None,
+                 stop_ids: Optional[Sequence[int]] = None) -> torch.Tensor:
+        """Appends up to max_new_tokens sampled tokens to idx (B, T). temperature=0 means greedy.
+
+        If stop_ids is given, generation ends as soon as every row has just produced one
+        of them (the stop token is kept at the end of the output).
+        """
         if idx.dim() != 2:
             raise ValueError(f"idx must have shape (batch, seq_len), got {tuple(idx.shape)}")
         if max_new_tokens < 0:
@@ -89,6 +95,8 @@ class TinyGPT(nn.Module):
         if top_k is not None and top_k <= 0:
             raise ValueError("top_k must be a positive int or None")
 
+        stop = (torch.tensor(list(stop_ids), dtype=torch.long, device=idx.device)
+                if stop_ids else None)
         was_training = self.training
         self.eval()
         try:
@@ -107,6 +115,8 @@ class TinyGPT(nn.Module):
                     probs = F.softmax(logits, dim=-1)
                     next_id = torch.multinomial(probs, num_samples=1, generator=generator)
                 idx = torch.cat([idx, next_id], dim=1)
+                if stop is not None and torch.isin(next_id, stop).all():
+                    break
         finally:
             self.train(was_training)
         return idx

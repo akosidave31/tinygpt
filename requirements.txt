@@ -1,4 +1,6 @@
-# TinyGPT v0.1: the core needs only PyTorch (Colab already has it).
+# TinyGPT: the model and training need only PyTorch (Colab already has it).
 # PyTorch provides tensors, autograd, nn.Linear, GELU, dropout, cross-entropy,
 # AdamW and fp16 autocast. Everything else in the model is written in this repo.
 torch>=2.0
+# Used once by data/prepare_v03.py to download the everyday-conversations chat set.
+datasets

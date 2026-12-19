@@ -8,8 +8,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Dict, Tuple, Type, TypeVar
 
-VERSION = "0.1.1"
-VERSION_TAG = "v0.1.1"
+VERSION = "0.3.0"
+VERSION_TAG = "v0.3"
 
 _C = TypeVar("_C")
 
@@ -112,14 +112,28 @@ class TrainConfig:
         return _from_dict(cls, d)
 
 
-# Named setups. "t4" is the real run; "cpu_smoke" is a small run that finishes
-# in a few minutes on a CPU, for machines without a GPU.
+# Named setups.
+# "t4" / "cpu_smoke": the v0.1 Shakespeare character model (unchanged since v0.1.0).
+# "ts_pretrain": v0.3 stage 1, plain English from TinyStories, 512-character context.
+# "sft": v0.3 stage 2, chat fine-tuning that starts from a ts_pretrain checkpoint.
+# vocab_size is always set from the tokenizer at run time.
 PRESETS: Dict[str, Dict[str, Dict[str, Any]]] = {
     "t4": {"model": {}, "train": {}},
     "cpu_smoke": {
         "model": {"block_size": 64, "n_layer": 2, "n_head": 2, "n_embd": 64, "dropout": 0.0},
         "train": {"batch_size": 16, "max_iters": 200, "eval_interval": 50, "eval_iters": 10,
                   "log_interval": 10, "warmup_iters": 20, "amp": False, "device": "cpu"},
+    },
+    "ts_pretrain": {
+        "model": {"block_size": 512, "dropout": 0.0},
+        "train": {"batch_size": 32, "max_iters": 8000, "eval_interval": 500, "eval_iters": 50,
+                  "log_interval": 100, "warmup_iters": 200},
+    },
+    "sft": {
+        "model": {"block_size": 512, "dropout": 0.1},
+        "train": {"batch_size": 32, "max_iters": 2000, "eval_interval": 100, "eval_iters": 1,
+                  "log_interval": 50, "learning_rate": 3e-4, "min_lr": 3e-5,
+                  "warmup_iters": 50, "early_stop_patience": 5},
     },
 }
 
